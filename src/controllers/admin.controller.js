@@ -1,4 +1,3 @@
-
 import { extractTextFromPDF } from "../services/pdf.service.js";
 import { splitText } from "../services/splitText.js";
 import { createEmbeddings } from "../services/embedding.service.js";
@@ -6,10 +5,6 @@ import { index } from "../services/pinecone.service.js";
 import { randomUUID } from "crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "url";
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 const batchArray = (items, batchSize) => {
   const size = Math.max(1, batchSize);
@@ -31,76 +26,6 @@ const getDocumentsCacheTtlMs = () => {
 
 const clearDocumentsCache = () => {
   documentsCache.clear();
-};
-
-const getUploadsDir = () => path.resolve(__dirname, "../../uploads");
-
-const getDocumentsRegistryPath = () => path.join(getUploadsDir(), ".documents-registry.json");
-
-const readDocumentsRegistry = () => {
-  try {
-    const registryPath = getDocumentsRegistryPath();
-    if (!fs.existsSync(registryPath)) return [];
-    const raw = fs.readFileSync(registryPath, "utf8");
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((item) => typeof item?.sourceFile === "string" && item.sourceFile.trim())
-      .map((item) => ({
-        sourceFile: item.sourceFile.trim(),
-        addedAt: typeof item.addedAt === "string" ? item.addedAt : new Date().toISOString(),
-      }));
-  } catch {
-    return [];
-  }
-};
-
-const writeDocumentsRegistry = (items) => {
-  const uploadsDir = getUploadsDir();
-  fs.mkdirSync(uploadsDir, { recursive: true });
-  const registryPath = getDocumentsRegistryPath();
-  fs.writeFileSync(registryPath, JSON.stringify(items, null, 2), "utf8");
-};
-
-const addToDocumentsRegistry = (sourceFile) => {
-  const trimmed = typeof sourceFile === "string" ? sourceFile.trim() : "";
-  if (!trimmed) return;
-
-  const current = readDocumentsRegistry();
-  if (current.some((item) => item.sourceFile === trimmed)) return;
-
-  current.push({ sourceFile: trimmed, addedAt: new Date().toISOString() });
-  writeDocumentsRegistry(current);
-};
-
-const removeFromDocumentsRegistry = (sourceFile) => {
-  const trimmed = typeof sourceFile === "string" ? sourceFile.trim() : "";
-  if (!trimmed) return;
-
-  const current = readDocumentsRegistry();
-  const next = current.filter((item) => item.sourceFile !== trimmed);
-  if (next.length === current.length) return;
-  writeDocumentsRegistry(next);
-};
-
-const getPineconeQueryTimeoutMs = () => {
-  const raw = Number.parseInt(process.env.PINECONE_QUERY_TIMEOUT_MS || "30000", 10);
-  if (!Number.isFinite(raw) || raw <= 0) return 30000;
-  return raw;
-};
-
-const withTimeout = async (promise, timeoutMs, message) => {
-  let timer;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
 };
 
 const ingestPDFFile = async (filePath, originalName) => {
@@ -190,7 +115,6 @@ export const uploadPDF = async (req, res) => {
       const filePath = file?.path;
       if (!filePath) continue;
       const sourceFile = file?.originalname || path.basename(filePath);
-      addToDocumentsRegistry(sourceFile);
       const stats = await ingestPDFFile(filePath, sourceFile);
       results.push({ sourceFile, path: filePath, ...stats });
     }
@@ -215,7 +139,7 @@ export const savePDF = async (req, res) => {
     let fileName = uploadedFile?.originalname || filenameFromQuery || filenameFromHeader || "";
 
     if (!filePath && Buffer.isBuffer(req.body) && req.body.length > 0) {
-      const uploadsDir = req.uploadsDir || getUploadsDir();
+      const uploadsDir = req.uploadsDir || path.resolve(process.cwd(), "uploads");
       fs.mkdirSync(uploadsDir, { recursive: true });
       filePath = path.join(uploadsDir, `${randomUUID()}.pdf`);
       fs.writeFileSync(filePath, req.body);
@@ -231,7 +155,6 @@ export const savePDF = async (req, res) => {
     if (!fileName.trim()) {
       fileName = path.basename(filePath);
     }
-    addToDocumentsRegistry(fileName);
 
     const shouldWait = String(req.query.wait || "false").toLowerCase() === "true";
 
@@ -286,7 +209,7 @@ export const listDocuments = async (req, res) => {
   try {
     const limitRaw = req.query?.limit;
     const limitNum = Number(limitRaw);
-    const limit = Number.isFinite(limitNum) ? Math.min(1000, Math.max(1, Math.trunc(limitNum))) : 100;
+    const limit = Number.isFinite(limitNum) ? Math.min(1000, Math.max(1, Math.trunc(limitNum))) : 500;
 
     const initialPaginationToken =
       typeof req.query?.paginationToken === "string" ? req.query.paginationToken : undefined;
@@ -301,12 +224,14 @@ export const listDocuments = async (req, res) => {
     const maxPagesNum = Number(maxPagesRaw);
     const maxPages = Number.isFinite(maxPagesNum)
       ? Math.min(500, Math.max(1, Math.trunc(maxPagesNum)))
-      : 25;
+      : 200;
 
-    const scanPages = scanAll
-      ? (exact ? maxPages : Math.min(maxPages, 8))
-      : Number.isFinite(scanPagesNum)
-        ? Math.min(maxPages, Math.max(1, Math.trunc(scanPagesNum)))
+    // Always honor explicit scanPages from query, including when scanAll=true.
+    // This allows requests like /api/admin/documents?scanAll=true&scanPages=5.
+    const scanPages = Number.isFinite(scanPagesNum)
+      ? Math.min(maxPages, Math.max(1, Math.trunc(scanPagesNum)))
+      : scanAll
+        ? maxPages
         : 5;
 
     const cacheable = !initialPaginationToken && !forceRefresh;
@@ -334,27 +259,15 @@ export const listDocuments = async (req, res) => {
     let lastNamespace = namespace || "__default__";
     let nextPaginationToken;
     let stableSourcePages = 0;
-    let pineconeError;
-    const pineconeTimeoutMs = getPineconeQueryTimeoutMs();
 
     for (let page = 0; page < scanPages; page += 1) {
       const previousSourceCount = counts.size;
-      let result;
-      try {
-        result = await withTimeout(
-          index.fetchByMetadata({
-            filter: { sourceFile: { $exists: true } },
-            limit,
-            paginationToken,
-            namespace,
-          }),
-          pineconeTimeoutMs,
-          `Pinecone query timed out after ${pineconeTimeoutMs}ms`
-        );
-      } catch (err) {
-        pineconeError = err?.message || "Failed to list documents from Pinecone";
-        break;
-      }
+      const result = await index.fetchByMetadata({
+        filter: { sourceFile: { $exists: true } },
+        limit,
+        paginationToken,
+        namespace,
+      });
 
       lastNamespace = result.namespace;
       const records = Object.values(result.records || {});
@@ -383,26 +296,6 @@ export const listDocuments = async (req, res) => {
       .map(([sourceFile, recordsInScan]) => ({ sourceFile, recordsInScan }))
       .sort((a, b) => a.sourceFile.localeCompare(b.sourceFile));
 
-    const registryItems = readDocumentsRegistry();
-    for (const item of registryItems) {
-      if (!documents.some((doc) => doc.sourceFile === item.sourceFile)) {
-        documents.push({ sourceFile: item.sourceFile, recordsInScan: 0 });
-      }
-    }
-
-    const jobFiles = new Set(
-      [...ingestionJobs.values()]
-        .map((job) => (typeof job?.file === "string" ? job.file.trim() : ""))
-        .filter(Boolean)
-    );
-    for (const sourceFile of jobFiles) {
-      if (!documents.some((doc) => doc.sourceFile === sourceFile)) {
-        documents.push({ sourceFile, recordsInScan: 0 });
-      }
-    }
-
-    documents.sort((a, b) => a.sourceFile.localeCompare(b.sourceFile));
-
     const response = {
       documents,
       scannedRecords,
@@ -410,11 +303,8 @@ export const listDocuments = async (req, res) => {
       nextPaginationToken,
       namespace: lastNamespace,
       isApproximate: scanAll && !exact,
-      pineconeError,
       note:
-        pineconeError
-          ? "Partial results returned: Pinecone query timed out."
-          : nextPaginationToken && !scanAll
+        nextPaginationToken && !scanAll
           ? "More results available. Pass paginationToken to continue scanning, or use scanAll=true."
           : nextPaginationToken && scanAll && !exact
             ? "Approximate scan completed early for speed. Pass exact=true for full exhaustive scan."
@@ -457,7 +347,6 @@ export const deleteDocumentBySourceFile = async (req, res) => {
       filter: { sourceFile: { $eq: sourceFile } },
       namespace,
     });
-    removeFromDocumentsRegistry(sourceFile);
 
     clearDocumentsCache();
 
